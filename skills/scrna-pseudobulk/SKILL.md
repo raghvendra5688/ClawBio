@@ -141,7 +141,7 @@ uv run python clawbio.py run scrna-pseudobulk --input annotated.h5ad --output ou
 uv run python clawbio.py run scrna-pseudobulk --demo --output /abs/path/demo_out
 ```
 
-Flags: `--sample-key`, `--group-key`, `--groups`, `--covariates`, `--min-cells` (30), `--min-samples-per-level` (2), `--replicate-covariates`, `--layer`, `--design-formula` (only printed in the report), `--contrast` (printed in the report; its factor, e.g. `condition` in `condition,stim,ctrl`, also becomes the default `--replicate-covariates`, so a donor missing from one cell type does not skip that cell type).
+Flags: `--sample-key`, `--group-key`, `--groups`, `--covariates`, `--min-cells` (30), `--min-samples-per-level` (2), `--replicate-covariates`, `--layer`, `--design-formula` (only printed in the report), `--contrast` (checked against the data, then printed in the report; its factor, e.g. `condition` in `condition,stim,ctrl`, also becomes the default `--replicate-covariates`, so a donor missing from one cell type does not skip that cell type).
 
 ## Demo
 
@@ -219,7 +219,7 @@ output_directory/
 
 - **Local-first**: No data leaves the machine.
 - **Disclaimer**: Every report includes the ClawBio medical disclaimer.
-- **Audit trail**: `reproducibility/` records the command, environment and output checksums.
+- **Audit trail**: `reproducibility/` records the command, environment and output checksums; `bash reproducibility/commands.sh [new_dir]` replays into a fresh folder (default `<output>_replay`).
 - **No hallucinated science**: The skill sums counts and filters; it never imputes or normalises values.
 
 ## Agent Boundary

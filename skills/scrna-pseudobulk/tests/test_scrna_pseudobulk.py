@@ -352,3 +352,107 @@ cell_type,safe_name,n_samples,n_genes,total_cells,n_cells_per_sample
 synthetic Monocytes,synthetic_Monocytes,8,43,360,d1_ctrl=45;d1_stim=45;d2_ctrl=45;d2_stim=45;d3_ctrl=45;d3_stim=45;d4_ctrl=45;d4_stim=45
 synthetic T cells,synthetic_T_cells,8,43,400,d1_ctrl=50;d1_stim=50;d2_ctrl=50;d2_stim=50;d3_ctrl=50;d3_stim=50;d4_ctrl=50;d4_stim=50
 """})
+
+
+def _tiny(obs: dict, counts=None, n_genes: int = 3, dtype=np.float32, as_sparse: bool = False):
+    """AnnData from an obs dict; every cell has count 1 per gene unless counts is given."""
+    import scipy.sparse as sp
+
+    frame = pd.DataFrame(obs)
+    frame.index = [f"c{i}" for i in range(len(frame))]
+    x = np.ones((len(frame), n_genes), dtype=dtype) if counts is None else np.asarray(counts, dtype=dtype)
+    return anndata.AnnData(X=sp.csr_matrix(x) if as_sparse else x, obs=frame,
+                           var=pd.DataFrame(index=[f"G{i}" for i in range(x.shape[1])]))
+
+
+class TestReviewFindings:
+    """Regressions for the inline findings on 2d5a245 (each failed before its fix)."""
+
+    @pytest.mark.parametrize("name", ["sample_id", "n_cells"])
+    def test_reserved_covariate_names_are_rejected(self, name, tmp_path):
+        obs = {"sm": ["S1"] * 3 + ["S2"] * 3 + ["S3"] * 3 + ["S4"] * 3, "cell_type": ["T"] * 12,
+               name: ["S3"] * 3 + ["S4"] * 3 + ["S1"] * 3 + ["S2"] * 3, "condition": ["ctrl"] * 6 + ["treat"] * 6}
+        with pytest.raises(ValueError, match=f"reserved.*{name}"):
+            _agg(_tiny(obs), covariates=[name, "condition"], sample_key="sm")
+        proc = _run(["--input", str(_write(_tiny(obs), tmp_path)), "--output", str(tmp_path / "o"), "--sample-key", "sm",
+                     "--covariates", f"{name},condition", "--min-cells", "1"])
+        assert proc.returncode == 1 and "reserved" in proc.stderr and not (tmp_path / "o" / "pseudobulk").exists()
+
+    def test_colliding_group_file_names_never_overwrite(self, tmp_path):
+        groups = ["A+"] * 11 + ["Apos"] * 22 + ["Apos_2"] * 33
+        adata = _tiny({"sample": ["S1"] * 66, "cell_type": groups}, n_genes=1)
+        out = tmp_path / "out"
+        proc = _run(["--input", str(_write(adata, tmp_path)), "--output", str(out), "--sample-key", "sample", "--min-cells", "1"])
+        assert proc.returncode == 0, proc.stderr
+        files = sorted((out / "pseudobulk").glob("*_counts.csv"))
+        assert len(files) == 3
+        assert sorted(int(pd.read_csv(f).iloc[0, 1]) for f in files) == [11, 22, 33]
+        assert len(set(pd.read_csv(out / "tables" / "pseudobulk_summary.csv")["safe_name"])) == 3
+
+    def test_group_file_names_are_unique_case_insensitively(self):
+        names = _load_module().unique_safe_names(["Apos", "APOS", "apos", "Apos_2", "APOS_2"])
+        assert len({n.lower() for n in names.values()}) == 5
+
+    @pytest.mark.parametrize("key", ["sample", "cell_type"])
+    @pytest.mark.parametrize("bad", [None, "", "   "])
+    def test_missing_or_blank_identifiers_are_rejected(self, key, bad):
+        obs = {"sample": ["S1", "S1", "S3"], "cell_type": ["T", "T", "T"]}
+        obs[key] = [obs[key][0], bad, obs[key][2]]
+        with pytest.raises(ValueError, match=rf"'{key}'.*1 cell"):
+            _agg(_tiny(obs, counts=[[10], [20], [30]]), covariates=[])
+
+    @pytest.mark.parametrize("as_sparse", [False, True])
+    def test_counts_are_summed_exactly(self, as_sparse):
+        obs = {"sample": ["S1", "S1"], "cell_type": ["T", "T"]}
+        adata = _tiny(obs, counts=[[16777216], [1]], as_sparse=as_sparse)  # float32 cannot hold 16777217
+        assert int(_agg(adata, covariates=[])["groups"]["T"][0].iloc[0, 0]) == 16777217
+
+    @pytest.mark.parametrize("as_sparse", [False, True])
+    def test_near_integer_counts_are_rejected(self, as_sparse):
+        obs = {"sample": ["S1"] * 1000, "cell_type": ["T"] * 1000}
+        with pytest.raises(ValueError, match="integer"):
+            _agg(_tiny(obs, counts=np.full((1000, 1), 100.0009), dtype=np.float64, as_sparse=as_sparse), covariates=[])
+
+    @pytest.mark.parametrize("mode", ["demo", "input"])
+    def test_replay_script_runs_and_regenerates_the_tables(self, mode, tmp_path):
+        import os
+
+        work = tmp_path / "dir with spaces"
+        work.mkdir()
+        out = work / "out dir"
+        if mode == "demo":
+            args = ["--demo", "--output", str(out)]
+        else:
+            args = ["--input", str(_write(_make_adata(), work, "in put.h5ad")), "--output", str(out)] + BASE_ARGS + [
+                "--min-cells", "10", "--design-formula", "~ donor + condition", "--contrast", "condition,stim,ctrl"]
+        assert _run(args).returncode == 0
+        import shutil
+
+        bash = next((b for b in ("C:/Program Files/Git/bin/bash.exe", shutil.which("bash")) if b and Path(b).exists()), None)
+        if bash is None:
+            pytest.skip("needs bash")
+        script = out / "reproducibility" / "commands.sh"
+        if sys.platform == "win32":  # the shared helper writes the script path with backslashes on Windows
+            script.write_text(script.read_text().replace("skills\\scrna-pseudobulk\\", "skills/scrna-pseudobulk/"), newline="\n")
+        env = {**os.environ, "CLAWBIO_ROOT": REPO_ROOT.as_posix(), "PYTHON": Path(sys.executable).as_posix()}
+        replay = subprocess.run([bash, script.as_posix()], capture_output=True, text=True, env=env)
+        assert replay.returncode == 0, replay.stderr
+        fresh = Path(str(out) + "_replay")
+        original = sorted(p.name for p in (out / "pseudobulk").glob("*.csv"))
+        assert original and original == sorted(p.name for p in (fresh / "pseudobulk").glob("*.csv"))
+        for name in original:
+            assert (out / "pseudobulk" / name).read_bytes() == (fresh / "pseudobulk" / name).read_bytes()
+        assert any((out / "pseudobulk").iterdir())  # the original run is untouched
+
+    @pytest.mark.parametrize("contrast, needle", [
+        ("condition,rescue,ctrl", "rescue"), ("condition,treat,rescue", "rescue"),
+        ("batch,treat,ctrl", "batch"), ("condition,treat", "FACTOR,NUMERATOR,DENOMINATOR"),
+        ("condition,treat,treat", "differ")])
+    def test_invalid_contrast_is_rejected_before_any_command_is_printed(self, contrast, needle, tmp_path):
+        obs = {"sample": ["S1"] * 3 + ["S2"] * 3 + ["S3"] * 3 + ["S4"] * 3, "cell_type": ["T"] * 12,
+               "condition": ["ctrl"] * 6 + ["treat"] * 6}
+        out = tmp_path / "out"
+        proc = _run(["--input", str(_write(_tiny(obs), tmp_path)), "--output", str(out), "--sample-key", "sample",
+                     "--covariates", "condition", "--design-formula", "~ condition", "--contrast", contrast, "--min-cells", "1"])
+        assert proc.returncode == 1 and needle in proc.stderr
+        assert not out.exists() or not (out / "report.md").exists()

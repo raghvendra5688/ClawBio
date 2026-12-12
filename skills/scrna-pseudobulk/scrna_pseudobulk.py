@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,8 @@ from clawbio.common.reproducibility import (
 SKILL_NAME = "scrna-pseudobulk"
 SKILL_DIR = Path(__file__).resolve().parent
 DEMO_PATH = SKILL_DIR / "demo_synthetic_cells.h5ad"
+RESERVED_COVARIATES = {"sample_id", "n_cells"}  # written by this skill into every metadata table
+MAX_COUNT = 2**31 - 1  # per-cell count limit: keeps every int64 sum exact
 
 
 def safe_name(name: str) -> str:
@@ -46,13 +49,17 @@ def safe_name(name: str) -> str:
 
 
 def unique_safe_names(groups: list[str]) -> dict[str, str]:
-    """Map each group to a safe name, suffixing _2, _3 on collisions."""
-    used: dict[str, int] = {}
+    """Map each group to a safe name; on a collision (also case-insensitive) suffix _2, _3 until unused."""
+    taken: set[str] = set()
     mapping: dict[str, str] = {}
     for g in groups:
         base = safe_name(g)
-        used[base] = used.get(base, 0) + 1
-        mapping[g] = base if used[base] == 1 else f"{base}_{used[base]}"
+        name, n = base, 1
+        while name.lower() in taken:
+            n += 1
+            name = f"{base}_{n}"
+        taken.add(name.lower())
+        mapping[g] = name
     return mapping
 
 
@@ -66,12 +73,15 @@ def _counts_matrix(adata, layer: str | None):
     else:
         mat = adata.X
     data = mat.data if sp.issparse(mat) else np.asarray(mat)
-    if data.size and (not np.all(np.isfinite(data)) or np.any(data < 0) or not np.allclose(data, np.round(data))):
+    if data.size and (not np.all(np.isfinite(data)) or np.any(data < 0) or np.any(data != np.rint(data))):
         raise ValueError(
             "Pseudobulk needs raw integer counts (layers['counts'] or X); "
             "found negative, non-finite or non-integer values."
         )
-    return sp.csr_matrix(mat) if sp.issparse(mat) else np.asarray(mat)
+    if data.size and data.max() > MAX_COUNT:
+        raise ValueError(f"Counts above {MAX_COUNT} per cell are not supported (found {data.max():.0f}).")
+    # int64 accumulator: float32 cannot represent every sum above 2**24
+    return sp.csr_matrix(mat, dtype=np.int64) if sp.issparse(mat) else np.asarray(mat).astype(np.int64)
 
 
 def aggregate_pseudobulk(adata, *, sample_key: str, group_key: str, covariates: list[str], min_cells: int = 30,
@@ -81,6 +91,13 @@ def aggregate_pseudobulk(adata, *, sample_key: str, group_key: str, covariates: 
     for col in [sample_key, group_key, *covariates]:
         if col not in adata.obs.columns:
             raise ValueError(f"Column '{col}' not found in obs.")
+    reserved = sorted(set(covariates) & RESERVED_COVARIATES)
+    if reserved:
+        raise ValueError(f"--covariates may not use the reserved metadata column name(s) {reserved}; rename the obs column(s).")
+    for col in (sample_key, group_key):
+        missing = int((adata.obs[col].isna() | adata.obs[col].astype(str).str.strip().eq("")).sum())
+        if missing:
+            raise ValueError(f"Column '{col}' has {missing} cell(s) with a missing or blank identifier; fix or remove them first.")
     replicate_covariates = covariates if replicate_covariates is None else replicate_covariates
     for col in replicate_covariates:
         if col not in covariates:
@@ -128,7 +145,7 @@ def aggregate_pseudobulk(adata, *, sample_key: str, group_key: str, covariates: 
                 dropped.append({"group": grp, "sample": smp, "n_cells": len(idx)})
                 continue
             summed = np.asarray(mat[idx].sum(axis=0)).ravel()
-            cols[smp] = np.rint(summed).astype(np.int64)
+            cols[smp] = summed.astype(np.int64)
             row = {"sample_id": smp}
             row.update({c: sample_meta[c][smp] for c in covariates})
             row["n_cells"] = len(idx)
@@ -243,12 +260,13 @@ def write_outputs(output_dir: Path, result: dict[str, Any], *, input_name: str, 
         input_checksum=sha256_file(input_path),
     )
 
+    q = lambda v: shlex.quote(str(v))  # noqa: E731  (the helper writes plain strings into the script unquoted)
     repro_args: list = ["--demo"] if is_demo else ["--input", ReproPath(input_path, anchor="auto")]
-    repro_args += ["--output", ReproPath(output_dir, anchor="output_dir")]
+    repro_args += ["--output", '"$REPLAY_OUT"']  # a fresh folder: the guard against non-empty output stays on
     if not is_demo:
-        repro_args += ["--sample-key", args.sample_key, "--group-key", args.group_key]
+        repro_args += ["--sample-key", q(args.sample_key), "--group-key", q(args.group_key)]
         if covariates:
-            repro_args += ["--covariates", ",".join(covariates)]
+            repro_args += ["--covariates", q(",".join(covariates))]
     for flag, val, default in (
         ("--min-cells", args.min_cells, 30),
         ("--min-samples-per-level", args.min_samples_per_level, 2),
@@ -259,12 +277,29 @@ def write_outputs(output_dir: Path, result: dict[str, Any], *, input_name: str, 
         ("--contrast", args.contrast, None),
     ):
         if val != default:
-            repro_args += [flag, str(val)]
+            repro_args += [flag, q(val)]
     write_portable_commands_sh(
         output_dir, ReproCommand(script_path=Path("skills/scrna-pseudobulk/scrna_pseudobulk.py"), args=repro_args,
-                                 comment="Replay this ClawBio scrna-pseudobulk run"), repo_root=_PROJECT_ROOT)
+                                 comment="Replay into a new folder: first argument, default <this output>_replay",
+                                 preflight=['REPLAY_OUT="${1:-${OUTPUT_DIR}_replay}"']), repo_root=_PROJECT_ROOT)
     write_environment_yml(output_dir, "clawbio-scrna-pseudobulk", pip_deps=["anndata", "numpy", "pandas", "scipy"])
     write_checksums(written, output_dir, anchor=output_dir)
+
+
+def validate_contrast(contrast: str, covariates: list[str], obs: pd.DataFrame) -> None:
+    """Check FACTOR,NUMERATOR,DENOMINATOR against the data before any rnaseq command is printed."""
+    parts = [p.strip() for p in contrast.split(",")]
+    if len(parts) != 3 or not all(parts):
+        raise ValueError(f"--contrast must be FACTOR,NUMERATOR,DENOMINATOR (for example condition,stim,ctrl); got '{contrast}'.")
+    factor, num, den = parts
+    if factor not in covariates:
+        raise ValueError(f"--contrast factor '{factor}' must be one of --covariates ({', '.join(covariates) or 'none'}).")
+    if num == den:
+        raise ValueError(f"--contrast numerator and denominator must differ; got '{num}' twice.")
+    levels = sorted(set(obs[factor].astype(str)))
+    absent = [lv for lv in (num, den) if lv not in levels]
+    if absent:
+        raise ValueError(f"--contrast level(s) {absent} not present in '{factor}'; available: {levels}.")
 
 
 def _split(value: str | None) -> list[str] | None:
@@ -317,6 +352,8 @@ def run(args: argparse.Namespace) -> None:
             replicate_covariates = [factor]
 
     adata = anndata.read_h5ad(input_path)
+    if args.contrast:
+        validate_contrast(args.contrast, covariates, adata.obs)
     result = aggregate_pseudobulk(
         adata, sample_key=args.sample_key, group_key=args.group_key, covariates=covariates,
         min_cells=args.min_cells, min_samples_per_level=args.min_samples_per_level, groups=_split(args.groups),
