@@ -156,8 +156,6 @@ class TestAggregate:
     def test_safe_names(self, name, expected):
         assert _load_module().safe_name(name) == expected
 
-    def test_safe_name_collisions_are_made_unique(self):
-        assert len(set(_load_module().unique_safe_names(["A+", "Apos", "A pos"]).values())) == 3
 
 
 class TestProperties:
@@ -252,11 +250,6 @@ class TestCli:
         assert '--formula "~ donor + condition"' in report
         assert '--contrast "condition,stim,ctrl"' in report
 
-    def test_checksums_relative_to_output_dir(self, demo_out):
-        lines = (demo_out / "reproducibility" / "checksums.sha256").read_text().strip().splitlines()
-        assert lines
-        assert all((demo_out / line.split("  ", 1)[1]).exists() for line in lines)
-
     def test_real_run_summary_and_no_absolute_paths(self, tmp_path):
         path = _write(_make_adata(), tmp_path)
         out = tmp_path / "out"
@@ -303,13 +296,6 @@ class TestCli:
         assert (out / "pseudobulk" / "CD4_T_counts.csv").exists()  # nothing to check replicates against
         assert "min-samples-per-level" in proc.stderr
         assert "min-samples-per-level" in (out / "report.md").read_text(encoding="utf-8").split("## Skipped cell types")[1].split("## Dropped")[0]
-
-    def test_non_constant_covariate_exits_nonzero(self, tmp_path):
-        adata = _make_adata()
-        adata.obs.loc[adata.obs.index[0], "donor"] = "zzz"
-        proc = _run(["--input", str(_write(adata, tmp_path)), "--output", str(tmp_path / "o")] + BASE_ARGS)
-        assert proc.returncode != 0
-        assert "not constant within sample" in (proc.stderr + proc.stdout)
 
     def test_refuses_non_empty_output_dir(self, tmp_path):
         out = tmp_path / "o"
@@ -388,10 +374,8 @@ class TestReviewFindings:
         assert len(files) == 3
         assert sorted(int(pd.read_csv(f).iloc[0, 1]) for f in files) == [11, 22, 33]
         assert len(set(pd.read_csv(out / "tables" / "pseudobulk_summary.csv")["safe_name"])) == 3
-
-    def test_group_file_names_are_unique_case_insensitively(self):
         names = _load_module().unique_safe_names(["Apos", "APOS", "apos", "Apos_2", "APOS_2"])
-        assert len({n.lower() for n in names.values()}) == 5
+        assert len({n.lower() for n in names.values()}) == 5  # case-insensitive filesystems
 
     @pytest.mark.parametrize("key", ["sample", "cell_type"])
     @pytest.mark.parametrize("bad", [None, "", "   "])

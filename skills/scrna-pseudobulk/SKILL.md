@@ -143,14 +143,6 @@ uv run python clawbio.py run scrna-pseudobulk --demo --output /abs/path/demo_out
 
 Flags: `--sample-key`, `--group-key`, `--groups`, `--covariates`, `--min-cells` (30), `--min-samples-per-level` (2), `--replicate-covariates`, `--layer`, `--design-formula` (only printed in the report), `--contrast` (checked against the data, then printed in the report; its factor, e.g. `condition` in `condition,stim,ctrl`, also becomes the default `--replicate-covariates`, so a donor missing from one cell type does not skip that cell type).
 
-## Demo
-
-```bash
-uv run python clawbio.py run scrna-pseudobulk --demo --output /tmp/scrna_pseudobulk_demo
-```
-
-Synthetic 4-donor ctrl/stim data; offline.
-
 ## Algorithm / Methodology
 
 1. **Counts**: use `layers["counts"]` if present, else `X`; reject non-integer values.
@@ -161,11 +153,6 @@ Synthetic 4-donor ctrl/stim data; offline.
 **Key thresholds / parameters**:
 - `--min-cells` 30: common pseudobulk practice; very small pseudobulk samples are noisy (see Squair et al. 2021).
 - `--min-samples-per-level` 2: a level with one sample has no replicate to estimate variance.
-
-## Example Queries
-
-- "Pseudobulk this annotated h5ad by cell type and donor"
-- "Test stim vs ctrl per cell type with donor as a covariate"
 
 ## Example Output
 
